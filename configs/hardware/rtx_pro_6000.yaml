@@ -26,7 +26,7 @@ common:
 
 stage1:
   stage: 1
-  train_data: "data/splits/stage1_clinical_align.json"
+  train_data: "data/splits/train.json"
   task_type: "multilabel"
   batch_size: 32
   grad_accum_steps: 1       # effective batch = 32
@@ -40,7 +40,7 @@ stage1:
 
 stage2:
   stage: 2
-  train_data: "data/splits/patient_disjoint_train.json"
+  train_data: "data/splits/train.json"
   task_type: "multilabel"
   batch_size: 16
   grad_accum_steps: 2       # effective batch = 32
