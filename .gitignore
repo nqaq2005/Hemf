@@ -1,0 +1,69 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual Environments
+venv/
+.venv/
+env/
+.env/
+ENV/
+env.bak/
+venv.bak/
+
+# PyTorch / Deep Learning / Checkpoints & Logs
+checkpoints/
+*.pt
+*.pth
+*.bin
+*.ckpt
+wandb/
+runs/
+tensorboard/
+*.safetensors
+
+# Data & Datasets
+data/
+datasets/
+*.h5
+*.hdf5
+*.tar
+*.tar.gz
+*.zip
+
+# IDE & Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Logs & Temporary files
+logs/
+*.log
+scratch/
+tmp/
+.pytest_cache/
+.coverage
+htmlcov/
