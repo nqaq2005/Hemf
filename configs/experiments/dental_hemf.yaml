@@ -23,7 +23,7 @@ stage1:
 stage2:
   train_data: "data/splits/train.json"
   val_data: "data/splits/valid.json"
-  xray_drop_prob: 0.25
+  rgb_drop_prob: 0.25
   task_type: "multilabel"
   kl_weight: 0.1
   edl_weight: 0.5

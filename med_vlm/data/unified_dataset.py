@@ -19,27 +19,27 @@ __all__ = [
     "MODALITY_RGB",
     "MODALITY_XRAY",
     "MODALITY_OTHER",
-    "strip_xray_prompt_block",
+    "strip_rgb_prompt_block",
     "UnifiedMedicalDataset",
     "MultiImageCollator",
 ]
 
-_XRAY_BLOCK_RE = re.compile(
-    r"(?:^|\n)[ \t]*(?:X-Rays|X光片)[ \t]*[:：][ \t]*(?:\n[ \t]*(?:xray|X光片)-\d+[ \t]*[:：][ \t]*<image>[ \t]*)*",
+_RGB_BLOCK_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:Images|Photographs|图片|照片)[ \t]*[:：][ \t]*(?:\n[ \t]*(?:image|photo|photograph|图片|照片)-\d+[ \t]*[:：][ \t]*<image>[ \t]*)*",
     flags=re.IGNORECASE,
 )
-_XRAY_LINE_RE = re.compile(
-    r"(?:^|\n)[ \t]*(?:xray|X光片)-\d+[ \t]*[:：][ \t]*<image>[ \t]*",
+_RGB_LINE_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:image|photo|photograph|图片|照片)-\d+[ \t]*[:：][ \t]*<image>[ \t]*",
     flags=re.IGNORECASE,
 )
 
 
-def strip_xray_prompt_block(question: str) -> str:
-    """Remove X-Rays / X光片 blocks and xray-<n>: <image> lines when X-ray images are dropped."""
+def strip_rgb_prompt_block(question: str) -> str:
+    """Remove Images / 图片 blocks and image-<n>: <image> lines when RGB images are dropped."""
     if not question:
         return question
-    cleaned = _XRAY_BLOCK_RE.sub("\n", question)
-    cleaned = _XRAY_LINE_RE.sub("", cleaned)
+    cleaned = _RGB_BLOCK_RE.sub("\n", question)
+    cleaned = _RGB_LINE_RE.sub("", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
 
@@ -79,7 +79,7 @@ class UnifiedMedicalDataset(Dataset):
         vit_transform: Callable[[Image.Image], torch.Tensor] | None = None,
         cnn_transform: Callable[[Image.Image], torch.Tensor] | None = None,
         text_dropout_prob: float = 0.0,
-        xray_drop_prob: float = 0.0,
+        rgb_drop_prob: float = 0.0,
         seed: int = 42,
         return_pil_images: bool = False,
         deterministic_per_index: bool = False,
@@ -96,7 +96,7 @@ class UnifiedMedicalDataset(Dataset):
         self.vit_transform = vit_transform or _default_image_transform(224)
         self.cnn_transform = cnn_transform or _default_image_transform(224)
         self.text_dropout_prob = float(text_dropout_prob)
-        self.xray_drop_prob = float(xray_drop_prob)
+        self.rgb_drop_prob = float(rgb_drop_prob)
         self.seed = int(seed)
         self.return_pil_images = bool(return_pil_images)
         self.deterministic_per_index = bool(deterministic_per_index)
@@ -122,17 +122,17 @@ class UnifiedMedicalDataset(Dataset):
         rng: random.Random | None = None,
     ) -> tuple[list[str], list[int], bool]:
         active_rng = rng if rng is not None else self._rng
-        if self.xray_drop_prob > 0.0 and active_rng.random() < self.xray_drop_prob:
-            non_xray = [
+        if self.rgb_drop_prob > 0.0 and active_rng.random() < self.rgb_drop_prob:
+            non_rgb = [
                 (img, mod)
                 for img, mod in zip(images, modalities)
-                if mod != MODALITY_XRAY
+                if mod != MODALITY_RGB
             ]
-            # Never leave a sample with 0 images if it only had X-rays
-            if non_xray:
-                kept_imgs, kept_mods = zip(*non_xray)
-                dropped_xray = len(kept_imgs) < len(images)
-                return list(kept_imgs), list(kept_mods), dropped_xray
+            # Never leave a sample with 0 images if it only had RGB photographs
+            if non_rgb:
+                kept_imgs, kept_mods = zip(*non_rgb)
+                dropped_rgb = len(kept_imgs) < len(images)
+                return list(kept_imgs), list(kept_mods), dropped_rgb
         return images, modalities, False
 
     def _build_question(
@@ -156,7 +156,7 @@ class UnifiedMedicalDataset(Dataset):
             modalities = [MODALITY_OTHER] * len(images)
 
         rng = self._get_rng(idx)
-        images, modalities, dropped_xray = self._select_images_and_modalities(
+        images, modalities, dropped_rgb = self._select_images_and_modalities(
             images, modalities, rng=rng
         )
         if not images:
@@ -184,8 +184,8 @@ class UnifiedMedicalDataset(Dataset):
                 aux_labels[self.label_to_id[lbl]] = 1.0
 
         raw_question = rec.get("question", "")
-        if dropped_xray:
-            raw_question = strip_xray_prompt_block(raw_question)
+        if dropped_rgb:
+            raw_question = strip_rgb_prompt_block(raw_question)
         question = self._build_question(
             raw_question,
             rec.get("patient_info", ""),
