@@ -1,0 +1,27 @@
+# Experiment Profile: SLAKE Medical VQA (Dirichlet Evidential Head)
+# Task/experiment overrides layered on top of a hardware profile from configs/hardware/.
+
+experiment:
+  name: "slake_hemf"
+  description: "2-stage HEMF training on SLAKE bilingual medical VQA with Dirichlet EDL"
+
+common:
+  data_root: "data"
+  label_vocab: "data/splits/slake/slake_concept_vocab.json"
+
+stage1:
+  train_data: "data/splits/slake/slake_train.json"
+  task_type: "dirichlet"
+  kl_weight: 0.1
+  edl_weight: 0.25
+  lora_r: 16
+  output_subdir: "stage1_slake_align"
+
+stage2:
+  train_data: "data/splits/slake/slake_train.json"
+  val_data: "data/splits/slake/slake_valid.json"
+  task_type: "dirichlet"
+  kl_weight: 0.1
+  edl_weight: 0.5
+  lora_r: 16
+  output_subdir: "stage2_slake"

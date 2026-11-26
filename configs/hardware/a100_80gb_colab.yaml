@@ -1,0 +1,52 @@
+# Hardware Profile: 1x NVIDIA A100 80GB (Google Colab)
+# Effective batch size = 32 across Stage 1 and Stage 2.
+# Frequent checkpointing (save_every=200) to protect against Colab session disconnects.
+
+hardware:
+  name: "a100_80gb_colab"
+  expected_min_vram_gb: 70
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+    TOKENIZERS_PARALLELISM: "false"
+    OMP_NUM_THREADS: "8"
+
+common:
+  llm_model_name: "Qwen/Qwen2.5-3B-Instruct"
+  vlm_model_name: "Qwen/Qwen2.5-VL-3B-Instruct"
+  data_root: "data"
+  label_vocab: "data/splits/label_vocab.json"
+  bf16: true
+  gradient_checkpointing: true
+  weight_decay: 0.01
+  log_every: 10
+  save_every: 200
+  num_workers: 4
+  seed: 42
+
+stage1:
+  stage: 1
+  train_data: "data/splits/stage1_clinical_align.json"
+  task_type: "multilabel"
+  batch_size: 16
+  grad_accum_steps: 2       # effective batch = 32
+  lr: 2.0e-4
+  warmup_steps: 100
+  max_steps: 1200
+  kl_weight: 0.1
+  edl_weight: 0.25
+  lora_r: 16
+  output_subdir: "stage1_align"
+
+stage2:
+  stage: 2
+  train_data: "data/splits/patient_disjoint_train.json"
+  task_type: "multilabel"
+  batch_size: 16
+  grad_accum_steps: 2       # effective batch = 32
+  lr: 5.0e-5
+  warmup_steps: 100
+  max_steps: 1500
+  kl_weight: 0.1
+  edl_weight: 0.5
+  lora_r: 16
+  output_subdir: "stage2_dental"
