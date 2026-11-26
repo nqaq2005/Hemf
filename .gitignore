@@ -43,8 +43,8 @@ tensorboard/
 *.safetensors
 
 # Data & Datasets
-data/
-datasets/
+/data/
+/datasets/
 *.h5
 *.hdf5
 *.tar
