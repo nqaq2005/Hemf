@@ -1,5 +1,5 @@
 # Experiment Profile: Dental 2-Stage HEMF (Multi-View / Missing-Modality Diagnosis)
-# Task/experiment overrides layered on top of a hardware profile from configs/hardware/.
+# Validation runs automatically at the end of every epoch.
 
 experiment:
   name: "dental_hemf"
@@ -8,7 +8,6 @@ experiment:
 common:
   data_root: "data"
   label_vocab: "data/splits/label_vocab.json"
-  eval_every: 200
 
 stage1:
   train_data: "data/splits/train.json"

@@ -1,6 +1,6 @@
 # Hardware Profile: 1x NVIDIA A100 40GB (Google Colab SXM4-40GB)
 # Effective batch size = 32 across Stage 1 and Stage 2, sized conservatively to avoid OOM
-# on 14-image records (SigLIP2-384 + ConvNeXt-L + Qwen2.5-3B bf16).
+# on 14-image records. Saves permanent epoch checkpoints + rolling backup every 200 steps.
 
 hardware:
   name: "a100_40gb_colab"
@@ -19,7 +19,7 @@ common:
   gradient_checkpointing: true
   weight_decay: 0.01
   log_every: 10
-  save_every: 200
+  backup_every: 200
   num_workers: 4
   seed: 42
 
@@ -31,7 +31,7 @@ stage1:
   grad_accum_steps: 2       # effective batch = 32
   lr: 2.0e-4
   warmup_steps: 100
-  max_steps: 1200
+  num_epochs: 3
   kl_weight: 0.1
   edl_weight: 0.25
   lora_r: 16
@@ -45,7 +45,7 @@ stage2:
   grad_accum_steps: 4       # effective batch = 32
   lr: 5.0e-5
   warmup_steps: 100
-  max_steps: 1500
+  num_epochs: 4
   kl_weight: 0.1
   edl_weight: 0.5
   lora_r: 16
