@@ -46,12 +46,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+VENV_DIR="$REPO_ROOT/.venv"
 if [[ -n "${PYTHON_BIN:-}" ]]; then
   PYTHON_BIN="$PYTHON_BIN"
-elif [[ -n "${VIRTUAL_ENV:-}" && -x "$VIRTUAL_ENV/bin/python" ]]; then
-  PYTHON_BIN="$VIRTUAL_ENV/bin/python"
-elif [[ -x "/home/nqaq2005/Projects/seminar/MBVLF-Multi-Branch-VL/.venv/bin/python" ]]; then
-  PYTHON_BIN="/home/nqaq2005/Projects/seminar/MBVLF-Multi-Branch-VL/.venv/bin/python"
+elif [[ -x "$VENV_DIR/bin/python" ]]; then
+  PYTHON_BIN="$VENV_DIR/bin/python"
+elif [[ -z "$DRY_RUN" ]]; then
+  echo "Project .venv not found; creating isolated .venv with pinned dependencies..."
+  bash "$REPO_ROOT/scripts/setup_env.sh"
+  PYTHON_BIN="$VENV_DIR/bin/python"
 else
   PYTHON_BIN="$(command -v python3)"
 fi

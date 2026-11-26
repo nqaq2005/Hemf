@@ -25,6 +25,7 @@ SAVE_EVERY=""
 LOG_EVERY=""
 NUM_WORKERS=""
 DRY_RUN=""
+USE_VENV=0
 SKIP_INSTALL=0
 
 while [[ $# -gt 0 ]]; do
@@ -42,17 +43,20 @@ while [[ $# -gt 0 ]]; do
     --log-every) LOG_EVERY="$2"; shift 2 ;;
     --num-workers) NUM_WORKERS="$2"; shift 2 ;;
     --dry-run) DRY_RUN="--dry-run"; shift ;;
+    --use-venv) USE_VENV=1; shift ;;
     --skip-install) SKIP_INSTALL=1; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
 
+VENV_DIR="$REPO_ROOT/.venv"
 if [[ -n "${PYTHON_BIN:-}" ]]; then
   PYTHON_BIN="$PYTHON_BIN"
-elif [[ -n "${VIRTUAL_ENV:-}" && -x "$VIRTUAL_ENV/bin/python" ]]; then
-  PYTHON_BIN="$VIRTUAL_ENV/bin/python"
-elif [[ -x "/home/nqaq2005/Projects/seminar/MBVLF-Multi-Branch-VL/.venv/bin/python" ]]; then
-  PYTHON_BIN="/home/nqaq2005/Projects/seminar/MBVLF-Multi-Branch-VL/.venv/bin/python"
+elif [[ -x "$VENV_DIR/bin/python" ]]; then
+  PYTHON_BIN="$VENV_DIR/bin/python"
+elif [[ "$USE_VENV" -eq 1 && -z "$DRY_RUN" ]]; then
+  bash "$REPO_ROOT/scripts/setup_env.sh"
+  PYTHON_BIN="$VENV_DIR/bin/python"
 else
   PYTHON_BIN="$(command -v python3)"
 fi
@@ -90,10 +94,10 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 export TOKENIZERS_PARALLELISM="false"
 export HF_HOME="${HF_HOME:-/content/hf_cache}"
 
-if [[ "$SKIP_INSTALL" -eq 0 && -z "$DRY_RUN" ]]; then
+if [[ "$SKIP_INSTALL" -eq 0 && -z "$DRY_RUN" && "$PYTHON_BIN" != "$VENV_DIR/bin/python" ]]; then
   if ! "$PYTHON_BIN" -c "import torch, transformers, timm, peft, accelerate, yaml" >/dev/null 2>&1; then
-    echo "Installing required packages into $PYTHON_BIN ..."
-    "$PYTHON_BIN" -m pip install -q -U torch torchvision transformers timm peft accelerate pyyaml pillow numpy pytest
+    echo "Installing pinned packages into $PYTHON_BIN ..."
+    "$PYTHON_BIN" -m pip install -q -r "$REPO_ROOT/requirements.txt"
   fi
 fi
 
