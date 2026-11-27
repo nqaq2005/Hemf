@@ -136,6 +136,14 @@ def build_train_argv(
     if vision_mode is not None:
         argv.extend(["--vision-mode", str(vision_mode)])
 
+    vit_model_name = st.get("vit_model_name", common.get("vit_model_name"))
+    if vit_model_name is not None:
+        argv.extend(["--vit-model-name", str(vit_model_name)])
+
+    cnn_model_name = st.get("cnn_model_name", common.get("cnn_model_name"))
+    if cnn_model_name is not None:
+        argv.extend(["--cnn-model-name", str(cnn_model_name)])
+
     val_data = st.get("val_data", common.get("val_data"))
     if val_data is not None:
         argv.extend(["--val-data", str(val_data)])

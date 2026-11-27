@@ -47,6 +47,26 @@ def test_gpu_configs_parse_cleanly_and_keep_effective_batch_32(
             assert parsed.batch_size * parsed.grad_accum_steps == 32
             assert parsed.bf16 is True
             assert parsed.gradient_checkpointing is True
+            assert parsed.vit_model_name == "google/siglip2-so400m-patch14-384"
+            assert parsed.cnn_model_name == "convnext_large_mlp.clip_laion2b_soup_ft_in12k_in1k_384"
+
+
+def test_experiment_override_of_vit_and_cnn_model_names(tmp_path: Path) -> None:
+    exp_yaml = tmp_path / "custom_vision.yaml"
+    exp_yaml.write_text(
+        "common:\n"
+        "  vit_model_name: google/siglip-base-patch16-384\n"
+        "  cnn_model_name: convnext_base.fb_in22k_ft_in1k_384\n",
+        encoding="utf-8",
+    )
+    cfg = load_hardware_config(
+        REPO_ROOT / "configs/hardware/rtx_pro_6000.yaml",
+        experiment_path=exp_yaml,
+    )
+    argv = build_train_argv(cfg, stage=1, backbone_mode="pure_llm")
+    parsed = parse_train_args(argv)
+    assert parsed.vit_model_name == "google/siglip-base-patch16-384"
+    assert parsed.cnn_model_name == "convnext_base.fb_in22k_ft_in1k_384"
 
 
 @pytest.mark.parametrize(

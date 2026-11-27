@@ -511,6 +511,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--backbone-mode", default="pure_llm", choices=["pure_llm", "vlm_decoder_only", "native_vlm"])
     parser.add_argument("--llm-model-name", default="Qwen/Qwen2.5-3B-Instruct")
     parser.add_argument("--vlm-model-name", default="Qwen/Qwen2.5-VL-3B-Instruct")
+    parser.add_argument("--vit-model-name", default="google/siglip2-so400m-patch14-384")
+    parser.add_argument("--cnn-model-name", default="convnext_large_mlp.clip_laion2b_soup_ft_in12k_in1k_384")
     parser.add_argument("--vision-mode", default="vit_cnn", choices=["vit_cnn", "vit_only", "cnn_only"])
     parser.add_argument("--stage", type=int, default=2, choices=[1, 2])
     parser.add_argument("--lora-r", type=int, default=16)
@@ -538,6 +540,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         backbone_mode=args.backbone_mode,
         llm_model_name=args.llm_model_name,
         vlm_model_name=args.vlm_model_name,
+        vit_name=args.vit_model_name,
+        cnn_name=args.cnn_model_name,
         vision_mode=args.vision_mode,
         torch_dtype="bfloat16" if use_bf16 else None,
     )
