@@ -72,6 +72,8 @@ class TrainConfig:
     vit_model_name: str = "google/siglip2-so400m-patch14-384"
     cnn_model_name: str = "convnext_large_mlp.clip_laion2b_soup_ft_in12k_in1k_384"
     vision_mode: str = "vit_cnn"
+    grid_size: int = 8
+    token_budget: int = 128
     stage: int = 1
     use_lora: bool = True
     lora_r: int = 16
@@ -83,6 +85,7 @@ class TrainConfig:
     batch_size: int = 4
     grad_accum_steps: int = 4
     lr: float = 1e-4
+    bridge_lr: Optional[float] = None
     weight_decay: float = 0.01
     warmup_steps: int = 100
     num_epochs: Optional[int] = None
@@ -115,9 +118,22 @@ _NO_DECAY_NAME_TOKENS: tuple[str, ...] = (
 )
 
 
+_BRIDGE_PARAM_PREFIXES: tuple[str, ...] = (
+    "hemf_bridge.",
+    "vision_encoder.",
+)
+
+
+def _is_bridge_param(name: str) -> bool:
+    clean = name[7:] if name.startswith("module.") else name
+    return clean.startswith(_BRIDGE_PARAM_PREFIXES)
+
+
 def build_optimizer_param_groups(
     model: nn.Module,
     weight_decay: float,
+    lr: Optional[float] = None,
+    bridge_lr: Optional[float] = None,
 ) -> list[dict[str, Any]]:
     """Split trainable parameters into decoupled weight-decay and no-decay groups.
 
@@ -125,23 +141,61 @@ def build_optimizer_param_groups(
     names match normalization, embedding, or learned query tokens are placed in
     the ``weight_decay=0.0`` group so AdamW does not decay calibrated biases
     (such as ``-3.0`` evidential head biases) or norm parameters.
+
+    When ``bridge_lr`` is provided, Stage-1 connector parameters
+    (``hemf_bridge.*`` and ``vision_encoder.*``) are placed in separate
+    parameter groups with ``lr=bridge_lr`` so Stage-2 LLM LoRA can train at a
+    higher ``lr`` without perturbing calibrated evidential heads.
     """
     decay_params: list[nn.Parameter] = []
     no_decay_params: list[nn.Parameter] = []
+    bridge_decay_params: list[nn.Parameter] = []
+    bridge_no_decay_params: list[nn.Parameter] = []
+
+    use_diff_lr = bridge_lr is not None
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
         lower_name = name.lower()
-        if param.ndim < 2 or any(tok in lower_name for tok in _NO_DECAY_NAME_TOKENS):
-            no_decay_params.append(param)
+        is_no_decay = param.ndim < 2 or any(tok in lower_name for tok in _NO_DECAY_NAME_TOKENS)
+        if use_diff_lr and _is_bridge_param(name):
+            if is_no_decay:
+                bridge_no_decay_params.append(param)
+            else:
+                bridge_decay_params.append(param)
         else:
-            decay_params.append(param)
+            if is_no_decay:
+                no_decay_params.append(param)
+            else:
+                decay_params.append(param)
 
     param_groups: list[dict[str, Any]] = []
     if decay_params:
-        param_groups.append({"params": decay_params, "weight_decay": float(weight_decay)})
+        grp: dict[str, Any] = {"params": decay_params, "weight_decay": float(weight_decay)}
+        if lr is not None and use_diff_lr:
+            grp["lr"] = float(lr)
+        param_groups.append(grp)
     if no_decay_params:
-        param_groups.append({"params": no_decay_params, "weight_decay": 0.0})
+        grp = {"params": no_decay_params, "weight_decay": 0.0}
+        if lr is not None and use_diff_lr:
+            grp["lr"] = float(lr)
+        param_groups.append(grp)
+    if bridge_decay_params:
+        param_groups.append(
+            {
+                "params": bridge_decay_params,
+                "weight_decay": float(weight_decay),
+                "lr": float(bridge_lr),
+            }
+        )
+    if bridge_no_decay_params:
+        param_groups.append(
+            {
+                "params": bridge_no_decay_params,
+                "weight_decay": 0.0,
+                "lr": float(bridge_lr),
+            }
+        )
     return param_groups
 
 
@@ -165,6 +219,28 @@ def _to_scalar(val: Optional[torch.Tensor]) -> float:
     if val is None:
         return 0.0
     return float(val.detach().float().mean().item())
+
+
+def resolve_vocab_head_dims(
+    label_vocab: Optional[str],
+    task_type: str,
+    default_num_classes: int = 121,
+    default_num_concepts: int = 64,
+) -> tuple[int, int]:
+    """Infer ``(num_classes, num_concepts)`` dynamically from ``label_vocab`` when provided."""
+    num_classes = int(default_num_classes)
+    num_concepts = int(default_num_concepts)
+    if not label_vocab:
+        return num_classes, num_concepts
+    from med_vlm.data.unified_dataset import _resolve_label_to_id
+
+    vocab_size = len(_resolve_label_to_id(label_vocab))
+    if vocab_size > 0:
+        if task_type == "multilabel":
+            num_classes = vocab_size
+        elif task_type in ("dirichlet", "closed_vqa"):
+            num_concepts = vocab_size
+    return num_classes, num_concepts
 
 
 def _move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
@@ -369,6 +445,10 @@ def run_training(
     torch.manual_seed(cfg.seed)
 
     if model is None:
+        num_classes, num_concepts = resolve_vocab_head_dims(
+            label_vocab=cfg.label_vocab,
+            task_type=cfg.task_type,
+        )
         hemf_cfg = HEMFConfig(
             backbone_mode=cfg.backbone_mode,
             llm_model_name=cfg.llm_model_name,
@@ -376,6 +456,10 @@ def run_training(
             vit_name=cfg.vit_model_name,
             cnn_name=cfg.cnn_model_name,
             vision_mode=cfg.vision_mode,
+            num_classes=num_classes,
+            num_concepts=num_concepts,
+            grid_size=cfg.grid_size,
+            token_budget=cfg.token_budget,
             torch_dtype="bfloat16" if cfg.bf16 else None,
         )
         model = HEMFMedLLM(hemf_cfg)
@@ -402,24 +486,14 @@ def run_training(
     eff_workers = cfg.num_workers if torch.cuda.is_available() else 0
     if dataloader is None or (val_dataloader is None and cfg.val_data):
         from torch.utils.data import DataLoader
-        from torchvision import transforms
 
-        from med_vlm.data.unified_dataset import MultiImageCollator, UnifiedMedicalDataset
+        from med_vlm.data.unified_dataset import (
+            MultiImageCollator,
+            UnifiedMedicalDataset,
+            build_vision_transforms,
+        )
 
-        vit_transform = transforms.Compose(
-            [
-                transforms.Resize((384, 384)),
-                transforms.ToTensor(),
-                transforms.Normalize(mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5)),
-            ]
-        )
-        cnn_transform = transforms.Compose(
-            [
-                transforms.Resize((384, 384)),
-                transforms.ToTensor(),
-                transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
-            ]
-        )
+        vit_transform, cnn_transform = build_vision_transforms(image_size=384)
 
     epoch_sampler: Optional[_ResumableEpochSampler] = None
     full_num_batches: Optional[int] = None
@@ -510,8 +584,20 @@ def run_training(
 
     eff_warmup = min(cfg.warmup_steps, max(1, planned_total_steps // 5)) if planned_total_steps < cfg.warmup_steps else cfg.warmup_steps
 
-    param_groups = build_optimizer_param_groups(model, cfg.weight_decay)
+    param_groups = build_optimizer_param_groups(
+        model,
+        cfg.weight_decay,
+        lr=cfg.lr,
+        bridge_lr=cfg.bridge_lr,
+    )
     optimizer = AdamW(param_groups, lr=cfg.lr)
+    if cfg.bridge_lr is not None:
+        logger.info(
+            "Differential LR enabled: llm_lr=%.2e, bridge_lr=%.2e (%d param groups)",
+            cfg.lr,
+            cfg.bridge_lr,
+            len(param_groups),
+        )
     scheduler = _build_cosine_schedule_with_warmup(
         optimizer=optimizer,
         num_warmup_steps=eff_warmup,
@@ -876,6 +962,8 @@ def parse_args(argv: Optional[list[str]] = None) -> TrainConfig:
     parser.add_argument("--vit-model-name", default="google/siglip2-so400m-patch14-384")
     parser.add_argument("--cnn-model-name", default="convnext_large_mlp.clip_laion2b_soup_ft_in12k_in1k_384")
     parser.add_argument("--vision-mode", default="vit_cnn", choices=["vit_cnn", "vit_only", "cnn_only"])
+    parser.add_argument("--grid-size", type=int, default=8)
+    parser.add_argument("--token-budget", type=int, default=128)
     parser.add_argument("--stage", type=int, default=1, choices=[1, 2])
     parser.add_argument("--no-lora", action="store_true")
     parser.add_argument("--lora-r", type=int, default=16)
@@ -887,6 +975,12 @@ def parse_args(argv: Optional[list[str]] = None) -> TrainConfig:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--grad-accum-steps", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument(
+        "--bridge-lr",
+        type=float,
+        default=None,
+        help="Optional separate learning rate for HEMFBridge + vision SVA adapters (default: same as --lr).",
+    )
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--num-epochs", type=int, default=None)
@@ -915,6 +1009,8 @@ def parse_args(argv: Optional[list[str]] = None) -> TrainConfig:
         vit_model_name=args.vit_model_name,
         cnn_model_name=args.cnn_model_name,
         vision_mode=args.vision_mode,
+        grid_size=args.grid_size,
+        token_budget=args.token_budget,
         stage=args.stage,
         use_lora=not args.no_lora,
         lora_r=args.lora_r,
@@ -926,6 +1022,7 @@ def parse_args(argv: Optional[list[str]] = None) -> TrainConfig:
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum_steps,
         lr=args.lr,
+        bridge_lr=args.bridge_lr,
         weight_decay=args.weight_decay,
         warmup_steps=args.warmup_steps,
         num_epochs=args.num_epochs,
