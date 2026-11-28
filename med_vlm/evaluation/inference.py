@@ -20,16 +20,20 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
 import torch
 from torch.utils.data import DataLoader
-from torchvision import transforms
 
 from med_vlm.constants import MODALITY_RGB, MODALITY_XRAY
-from med_vlm.data.unified_dataset import MultiImageCollator, UnifiedMedicalDataset
+from med_vlm.data.unified_dataset import (
+    MultiImageCollator,
+    UnifiedMedicalDataset,
+    build_vision_transforms,
+)
 from med_vlm.evaluation.evaluator import evaluate_predictions
 from med_vlm.models.hemf_llm import HEMFConfig, HEMFMedLLM
 from med_vlm.training.checkpointing import load_trainable_checkpoint
@@ -514,6 +518,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--vit-model-name", default="google/siglip2-so400m-patch14-384")
     parser.add_argument("--cnn-model-name", default="convnext_large_mlp.clip_laion2b_soup_ft_in12k_in1k_384")
     parser.add_argument("--vision-mode", default="vit_cnn", choices=["vit_cnn", "vit_only", "cnn_only"])
+    parser.add_argument("--grid-size", type=int, default=None, help="SVA spatial grid_size (auto-inferred from checkpoint if omitted, else 8).")
+    parser.add_argument("--token-budget", type=int, default=128)
     parser.add_argument("--stage", type=int, default=2, choices=[1, 2])
     parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--no-lora", action="store_true")
@@ -532,9 +538,61 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _infer_arch_from_checkpoint(
+    ckpt_path: str | Path,
+    default_grid_size: int = 8,
+    default_num_classes: int = 121,
+    default_num_concepts: int = 64,
+) -> tuple[int, int, int]:
+    """Infer ``(grid_size, num_classes, num_concepts)`` directly from checkpoint weights."""
+    grid_size = int(default_grid_size)
+    num_classes = int(default_num_classes)
+    num_concepts = int(default_num_concepts)
+    try:
+        raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        sd = raw.get("trainable_state_dict", raw) if isinstance(raw, dict) else {}
+        if isinstance(sd, dict):
+            for key in ("vision_encoder.sva.latent_queries", "hemf_bridge.spatial_pos_embed"):
+                t = sd.get(key)
+                if isinstance(t, torch.Tensor) and t.ndim >= 3:
+                    num_p = int(t.shape[1] if t.ndim == 3 else t.shape[2])
+                    side = int(math.isqrt(num_p))
+                    if side * side == num_p and side > 0:
+                        grid_size = side
+                        break
+            beta_w = sd.get("hemf_bridge.global_beta_head.3.weight")
+            if isinstance(beta_w, torch.Tensor) and beta_w.ndim == 2 and beta_w.shape[0] % 2 == 0 and beta_w.shape[0] > 0:
+                num_classes = int(beta_w.shape[0] // 2)
+            dir_w = sd.get("hemf_bridge.global_dir_head.3.weight")
+            if isinstance(dir_w, torch.Tensor) and dir_w.ndim == 2 and dir_w.shape[0] > 0:
+                num_concepts = int(dir_w.shape[0])
+    except Exception:
+        pass
+    return grid_size, num_classes, num_concepts
+
+
+def _infer_grid_size_from_checkpoint(ckpt_path: str | Path, default: int = 8) -> int:
+    grid_size, _, _ = _infer_arch_from_checkpoint(ckpt_path, default_grid_size=default)
+    return grid_size
+
+
 def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
     args = parse_args(argv)
     use_bf16 = not args.no_bf16
+    from med_vlm.training.trainer import resolve_vocab_head_dims
+
+    vocab_task_type = "dirichlet" if args.task == "slake_vqa" else "multilabel"
+    fallback_num_classes, fallback_num_concepts = resolve_vocab_head_dims(
+        label_vocab=args.label_vocab if Path(args.label_vocab).exists() else None,
+        task_type=vocab_task_type,
+    )
+    inferred_grid, eff_num_classes, eff_num_concepts = _infer_arch_from_checkpoint(
+        args.checkpoint,
+        default_grid_size=8,
+        default_num_classes=fallback_num_classes,
+        default_num_concepts=fallback_num_concepts,
+    )
+    eff_grid_size = int(args.grid_size) if args.grid_size is not None else inferred_grid
 
     hemf_cfg = HEMFConfig(
         backbone_mode=args.backbone_mode,
@@ -543,6 +601,10 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         vit_name=args.vit_model_name,
         cnn_name=args.cnn_model_name,
         vision_mode=args.vision_mode,
+        num_classes=eff_num_classes,
+        num_concepts=eff_num_concepts,
+        grid_size=eff_grid_size,
+        token_budget=args.token_budget,
         torch_dtype="bfloat16" if use_bf16 else None,
     )
     model = HEMFMedLLM(hemf_cfg)
@@ -551,22 +613,13 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
     model.configure_training_stage(stage=args.stage, use_lora=not args.no_lora, lora_r=args.lora_r)
 
     _missing, unexpected = load_trainable_checkpoint(model, args.checkpoint)
-    print(f"Loaded checkpoint: {args.checkpoint} (unexpected_keys={len(unexpected)})")
+    print(
+        f"Loaded checkpoint: {args.checkpoint} "
+        f"(grid_size={eff_grid_size}, num_classes={eff_num_classes}, "
+        f"num_concepts={eff_num_concepts}, unexpected_keys={len(unexpected)})"
+    )
 
-    vit_transform = transforms.Compose(
-        [
-            transforms.Resize((384, 384)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5)),
-        ]
-    )
-    cnn_transform = transforms.Compose(
-        [
-            transforms.Resize((384, 384)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
-        ]
-    )
+    vit_transform, cnn_transform = build_vision_transforms(image_size=384)
 
     with Path(args.test_data).open("r", encoding="utf-8") as f:
         raw_records = json.load(f)
