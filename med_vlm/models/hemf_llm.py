@@ -9,7 +9,10 @@ Supports three controlled architectural modes:
 
 from __future__ import annotations
 
+import os
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
 import torch
@@ -34,12 +37,12 @@ class HEMFConfig:
     cnn_name: str = "convnext_large_mlp.clip_laion2b_soup_ft_in12k_in1k_384"
     vision_mode: str = "vit_cnn"
     vision_dim: int = 768
-    grid_size: int = 6
+    grid_size: int = 8
     sva_num_heads: int = 8
     sva_depth: int = 2
     num_classes: int = 121
     num_concepts: int = 64
-    token_budget: int = 64
+    token_budget: int = 128
     use_stub_vision: bool = False
     torch_dtype: Optional[str] = None
 
@@ -187,6 +190,32 @@ def _is_extracted_causal_lm(module: nn.Module) -> bool:
     return False
 
 
+def _guard_incompatible_torchao() -> None:
+    """Guard PEFT against incompatible preinstalled torchao versions (e.g. Kaggle images)."""
+    try:
+        import peft.import_utils as piu
+    except Exception:
+        return
+    orig = getattr(piu, "is_torchao_available", None)
+    if not callable(orig) or getattr(orig, "_med_vlm_guarded", False):
+        return
+
+    def _safe_is_torchao_available(*args: Any, **kwargs: Any) -> bool:
+        try:
+            return bool(orig(*args, **kwargs))
+        except Exception:
+            return False
+
+    _safe_is_torchao_available._med_vlm_guarded = True  # type: ignore[attr-defined]
+    piu.is_torchao_available = _safe_is_torchao_available  # type: ignore[assignment]
+    # Also rebind already-imported `from peft.import_utils import is_torchao_available` references
+    # (e.g. `peft.tuners.lora.torchao.is_torchao_available`).
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is not None and (mod_name == "peft" or mod_name.startswith("peft.")):
+            if getattr(mod, "is_torchao_available", None) is orig:
+                setattr(mod, "is_torchao_available", _safe_is_torchao_available)
+
+
 def _resolve_torch_dtype(dtype_name: Optional[str]) -> Optional[torch.dtype]:
     if dtype_name is None:
         return None
@@ -248,17 +277,31 @@ class HEMFMedLLM(nn.Module):
         self._lora_applied = False
 
         dtype = _resolve_torch_dtype(config.torch_dtype)
+        offline_env = any(
+            os.environ.get(k, "").strip().lower() in ("1", "true", "yes")
+            for k in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+        )
         load_kwargs: dict[str, Any] = {}
         if dtype is not None:
             load_kwargs["torch_dtype"] = dtype
+
+        def _hf_kwargs(model_id: str, with_dtype: bool = False) -> dict[str, Any]:
+            kw = dict(load_kwargs) if with_dtype else {}
+            if offline_env or Path(model_id).exists():
+                kw["local_files_only"] = True
+            return kw
 
         if self.backbone_mode == "pure_llm":
             if llm is None:
                 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-                self.llm = AutoModelForCausalLM.from_pretrained(config.llm_model_name, **load_kwargs)
+                self.llm = AutoModelForCausalLM.from_pretrained(
+                    config.llm_model_name, **_hf_kwargs(config.llm_model_name, with_dtype=True)
+                )
                 if self.tokenizer is None:
-                    self.tokenizer = AutoTokenizer.from_pretrained(config.llm_model_name)
+                    self.tokenizer = AutoTokenizer.from_pretrained(
+                        config.llm_model_name, **_hf_kwargs(config.llm_model_name)
+                    )
             else:
                 self.llm = llm
         elif self.backbone_mode == "vlm_decoder_only":
@@ -266,11 +309,13 @@ class HEMFMedLLM(nn.Module):
                 from transformers import AutoModelForImageTextToText, AutoTokenizer
 
                 raw_vlm = AutoModelForImageTextToText.from_pretrained(
-                    config.vlm_model_name, **load_kwargs
+                    config.vlm_model_name, **_hf_kwargs(config.vlm_model_name, with_dtype=True)
                 )
                 self.llm = _extract_vlm_decoder(raw_vlm)
                 if self.tokenizer is None:
-                    self.tokenizer = AutoTokenizer.from_pretrained(config.vlm_model_name)
+                    self.tokenizer = AutoTokenizer.from_pretrained(
+                        config.vlm_model_name, **_hf_kwargs(config.vlm_model_name)
+                    )
             else:
                 self.llm = _extract_vlm_decoder(llm)
         else:  # native_vlm
@@ -278,14 +323,18 @@ class HEMFMedLLM(nn.Module):
                 from transformers import AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
 
                 self.llm = AutoModelForImageTextToText.from_pretrained(
-                    config.vlm_model_name, **load_kwargs
+                    config.vlm_model_name, **_hf_kwargs(config.vlm_model_name, with_dtype=True)
                 )
                 if self.processor is None:
-                    self.processor = AutoProcessor.from_pretrained(config.vlm_model_name)
+                    self.processor = AutoProcessor.from_pretrained(
+                        config.vlm_model_name, **_hf_kwargs(config.vlm_model_name)
+                    )
                 if self.tokenizer is None:
                     self.tokenizer = getattr(self.processor, "tokenizer", None)
                 if self.tokenizer is None:
-                    self.tokenizer = AutoTokenizer.from_pretrained(config.vlm_model_name)
+                    self.tokenizer = AutoTokenizer.from_pretrained(
+                        config.vlm_model_name, **_hf_kwargs(config.vlm_model_name)
+                    )
             else:
                 self.llm = llm
                 if self.tokenizer is None and self.processor is not None:
@@ -377,6 +426,7 @@ class HEMFMedLLM(nn.Module):
 
         if use_lora:
             if not self._lora_applied:
+                _guard_incompatible_torchao()
                 from peft import LoraConfig, TaskType, get_peft_model
 
                 target_modules = (
