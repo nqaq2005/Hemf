@@ -33,6 +33,7 @@ venv.bak/
 
 # PyTorch / Deep Learning / Checkpoints & Logs
 checkpoints/
+outputs/
 *.pt
 *.pth
 *.bin
