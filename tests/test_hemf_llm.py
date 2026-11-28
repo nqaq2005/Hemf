@@ -1073,3 +1073,24 @@ def test_run_training_gradient_checkpointing_calls_enable_input_require_grads_an
 
 
 
+
+
+def test_guard_incompatible_torchao_turns_importerror_into_false(monkeypatch):
+    """Outdated torchao (e.g. Kaggle 0.10.0) must not crash PEFT LoRA injection."""
+    import peft.import_utils as piu
+    import peft.tuners.lora.torchao as pt_ao
+
+    from med_vlm.models import hemf_llm as hl
+
+    def _raising() -> bool:
+        raise ImportError("Found an incompatible version of torchao")
+
+    monkeypatch.setattr(piu, "is_torchao_available", _raising)
+    monkeypatch.setattr(pt_ao, "is_torchao_available", _raising)
+    hl._guard_incompatible_torchao()
+    assert piu.is_torchao_available() is False
+    assert pt_ao.is_torchao_available() is False
+    # Idempotent
+    hl._guard_incompatible_torchao()
+    assert piu.is_torchao_available() is False
+    assert pt_ao.is_torchao_available() is False

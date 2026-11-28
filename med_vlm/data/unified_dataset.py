@@ -19,6 +19,8 @@ __all__ = [
     "MODALITY_RGB",
     "MODALITY_XRAY",
     "MODALITY_OTHER",
+    "LetterboxSquareResize",
+    "build_vision_transforms",
     "strip_rgb_prompt_block",
     "UnifiedMedicalDataset",
     "MultiImageCollator",
@@ -44,10 +46,63 @@ def strip_rgb_prompt_block(question: str) -> str:
     return cleaned.strip()
 
 
+class LetterboxSquareResize:
+    """Aspect-ratio-preserving resize along longest side + centered neutral gray padding."""
+
+    def __init__(
+        self,
+        size: int = 384,
+        fill: tuple[int, int, int] = (127, 127, 127),
+    ) -> None:
+        if size < 1:
+            raise ValueError(f"size must be >= 1, got {size}")
+        self.size = int(size)
+        self.fill = (int(fill[0]), int(fill[1]), int(fill[2]))
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        w, h = img.size
+        if w == self.size and h == self.size:
+            return img
+        scale = self.size / float(max(1, max(w, h)))
+        new_w = max(1, min(self.size, int(round(w * scale))))
+        new_h = max(1, min(self.size, int(round(h * scale))))
+        resized = img.resize((new_w, new_h), resample=Image.Resampling.BICUBIC)
+        if new_w == self.size and new_h == self.size:
+            return resized
+        canvas = Image.new("RGB", (self.size, self.size), color=self.fill)
+        pad_left = (self.size - new_w) // 2
+        pad_top = (self.size - new_h) // 2
+        canvas.paste(resized, (pad_left, pad_top))
+        return canvas
+
+
+def build_vision_transforms(
+    image_size: int = 384,
+    fill: tuple[int, int, int] = (127, 127, 127),
+) -> tuple[Callable[[Image.Image], torch.Tensor], Callable[[Image.Image], torch.Tensor]]:
+    """Build aspect-ratio-preserving (vit_transform, cnn_transform) pipelines."""
+    letterbox = LetterboxSquareResize(size=image_size, fill=fill)
+    vit_transform = transforms.Compose(
+        [
+            letterbox,
+            transforms.ToTensor(),
+            transforms.Normalize(mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5)),
+        ]
+    )
+    cnn_transform = transforms.Compose(
+        [
+            letterbox,
+            transforms.ToTensor(),
+            transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+        ]
+    )
+    return vit_transform, cnn_transform
+
+
 def _default_image_transform(image_size: int = 224) -> Callable[[Image.Image], torch.Tensor]:
     return transforms.Compose(
         [
-            transforms.Resize((image_size, image_size)),
+            LetterboxSquareResize(size=image_size),
             transforms.ToTensor(),
         ]
     )

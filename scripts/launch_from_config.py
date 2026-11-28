@@ -136,6 +136,14 @@ def build_train_argv(
     if vision_mode is not None:
         argv.extend(["--vision-mode", str(vision_mode)])
 
+    grid_size = st.get("grid_size", common.get("grid_size"))
+    if grid_size is not None:
+        argv.extend(["--grid-size", str(int(grid_size))])
+
+    token_budget = st.get("token_budget", common.get("token_budget"))
+    if token_budget is not None:
+        argv.extend(["--token-budget", str(int(token_budget))])
+
     vit_model_name = st.get("vit_model_name", common.get("vit_model_name"))
     if vit_model_name is not None:
         argv.extend(["--vit-model-name", str(vit_model_name)])
@@ -155,6 +163,10 @@ def build_train_argv(
     rgb_drop_prob = st.get("rgb_drop_prob", common.get("rgb_drop_prob"))
     if rgb_drop_prob is not None:
         argv.extend(["--rgb-drop-prob", str(rgb_drop_prob)])
+
+    bridge_lr = st.get("bridge_lr", common.get("bridge_lr"))
+    if bridge_lr is not None:
+        argv.extend(["--bridge-lr", str(bridge_lr)])
 
     text_dropout_prob = st.get("text_dropout_prob", common.get("text_dropout_prob"))
     if text_dropout_prob is not None:
@@ -194,11 +206,38 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--save-every", type=int, default=None, help="Optional periodic step checkpoint interval.")
     parser.add_argument("--log-every", type=int, default=None, help="Override logging interval.")
     parser.add_argument("--num-workers", type=int, default=None, help="Override DataLoader num_workers.")
+    parser.add_argument("--llm-model-name", type=str, default=None, help="Override LLM model ID or local offline folder.")
+    parser.add_argument("--vlm-model-name", type=str, default=None, help="Override VLM model ID or local offline folder.")
+    parser.add_argument("--vit-model-name", type=str, default=None, help="Override ViT model ID or local offline folder.")
+    parser.add_argument("--cnn-model-name", type=str, default=None, help="Override CNN model ID or local offline folder.")
+    parser.add_argument("--data-root", type=str, default=None, help="Override dataset root directory.")
+    parser.add_argument("--text-dropout-prob", type=float, default=None, help="Override text_dropout_prob.")
+    parser.add_argument("--rgb-drop-prob", type=float, default=None, help="Override rgb_drop_prob.")
+    parser.add_argument("--grid-size", type=int, default=None, help="Override SVA spatial grid_size.")
+    parser.add_argument("--token-budget", type=int, default=None, help="Override HEMF spatial token_budget.")
+    parser.add_argument("--ddp", action="store_true", help="Launch multi-GPU DDP training via torchrun + trainer_ddp.")
+    parser.add_argument("--nproc-per-node", type=int, default=None, help="Number of GPUs per node for DDP torchrun.")
     parser.add_argument("--python-bin", type=str, default=sys.executable)
     parser.add_argument("--dry-run", action="store_true", help="Print validated commands without executing.")
     args = parser.parse_args(argv)
 
     cfg = load_hardware_config(args.config, experiment_path=args.experiment)
+    for cli_val, key in (
+        (args.llm_model_name, "llm_model_name"),
+        (args.vlm_model_name, "vlm_model_name"),
+        (args.vit_model_name, "vit_model_name"),
+        (args.cnn_model_name, "cnn_model_name"),
+        (args.data_root, "data_root"),
+        (args.text_dropout_prob, "text_dropout_prob"),
+        (args.rgb_drop_prob, "rgb_drop_prob"),
+        (args.grid_size, "grid_size"),
+        (args.token_budget, "token_budget"),
+    ):
+        if cli_val is not None:
+            cfg["common"][key] = cli_val
+            for sec in ("stage1", "stage2"):
+                if key in cfg[sec]:
+                    cfg[sec][key] = cli_val
     env = os.environ.copy()
     root_str = str(REPO_ROOT)
     existing_pythonpath = env.get("PYTHONPATH", "")
@@ -260,8 +299,32 @@ def main(argv: Optional[list[str]] = None) -> int:
             num_workers=args.num_workers,
             init_from=init_from,
         )
-        cmd = [args.python_bin, "-m", "med_vlm.training.trainer", *train_argv]
-        print(f"[{cfg['hardware']['name']} | {args.backbone_mode} | stage={st}]")
+        use_ddp = bool(args.ddp or cfg["hardware"].get("ddp", False))
+        if use_ddp:
+            nproc = (
+                int(args.nproc_per_node)
+                if args.nproc_per_node is not None
+                else int(cfg["hardware"].get("num_gpus", 4))
+            )
+            sibling_torchrun = Path(args.python_bin).resolve().parent / "torchrun"
+            if sibling_torchrun.is_file() and os.access(sibling_torchrun, os.X_OK):
+                launcher_prefix = [
+                    str(sibling_torchrun),
+                    "--standalone",
+                    f"--nproc_per_node={nproc}",
+                ]
+            else:
+                launcher_prefix = [
+                    args.python_bin,
+                    "-m",
+                    "torch.distributed.run",
+                    "--standalone",
+                    f"--nproc_per_node={nproc}",
+                ]
+            cmd = [*launcher_prefix, "-m", "med_vlm.training.trainer_ddp", *train_argv]
+        else:
+            cmd = [args.python_bin, "-m", "med_vlm.training.trainer", *train_argv]
+        print(f"[{cfg['hardware']['name']} | {args.backbone_mode} | stage={st}{' | DDP' if use_ddp else ''}]")
         print("  " + " ".join(shlex.quote(c) for c in cmd))
 
         if not args.dry_run:

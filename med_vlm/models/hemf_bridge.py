@@ -127,8 +127,8 @@ class HEMFBridge(nn.Module):
         embed_weight: Tensor,
         num_classes: int = 121,
         num_concepts: int = 64,
-        token_budget: int = 64,
-        grid_size: int = 6,
+        token_budget: int = 128,
+        grid_size: int = 8,
         num_modalities: int = 3,
         local_pool_temp: float = 0.1,
         max_views: int = 32,
@@ -187,8 +187,12 @@ class HEMFBridge(nn.Module):
         self.question_proj = nn.Linear(llm_dim, vision_dim)
 
         # Modality, view, 2D spatial position, uncertainty, and semantic belief token encoders
+        # Initialize additive metadata embeddings at std=0.02 (ViT/BERT standard) so they never
+        # dilute unit-variance SVA spatial_tokens prior to TargetMatchedRMSNorm.
         self.modality_embed = nn.Embedding(num_modalities, vision_dim)
         self.view_pos_embed = nn.Embedding(self.max_views, vision_dim)
+        nn.init.normal_(self.modality_embed.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.view_pos_embed.weight, mean=0.0, std=0.02)
         self.spatial_pos_embed = nn.Parameter(
             torch.randn(1, 1, self.num_patches, vision_dim) * 0.02
         )
@@ -247,6 +251,7 @@ class HEMFBridge(nn.Module):
         Tensor,
         Tensor,
         Tensor,
+        Tensor,
     ]:
         """Run Level 1 & Level 2 Beta Subjective Logic fusion."""
         # Branch 1: Global opinion (smoothly bounded evidence prevents u -> 0 collapse on trivial negatives)
@@ -256,7 +261,7 @@ class HEMFBridge(nn.Module):
         pos_e_glob, neg_e_glob = glob_raw.chunk(2, dim=-1)
         bp_glob, bn_glob, u_glob, _, _ = evidence_to_beta_opinion(pos_e_glob, neg_e_glob)
 
-        # Branch 2: Local lesion patch opinion -> positive-evidence lesion salience -> temperature-scaled local pooling
+        # Branch 2: Local lesion patch opinion -> Class-Disentangled Evidential MIL Pooling
         loc_raw = self._bounded_evidence(
             self.local_beta_head(spatial_tokens), max_val=self.max_evidence_beta
         )
@@ -265,11 +270,10 @@ class HEMFBridge(nn.Module):
 
         salience_maps = bp_p.max(dim=-1).values  # [B, N, P] in [0, 1)
 
-        patch_weights = F.softmax(
-            salience_maps / max(self.local_pool_temp, 1e-4), dim=-1
-        ).unsqueeze(-1)  # [B, N, P, 1]
-        pos_e_loc = (patch_weights * pos_e_p).sum(dim=2)  # [B, N, C]
-        neg_e_loc = (patch_weights * neg_e_p).sum(dim=2)  # [B, N, C]
+        temp = max(self.local_pool_temp, 1e-4)
+        class_patch_weights = F.softmax(bp_p / temp, dim=2)  # [B, N, P, C]
+        pos_e_loc = (class_patch_weights * pos_e_p).sum(dim=2)  # [B, N, C]
+        neg_e_loc = (class_patch_weights * neg_e_p).sum(dim=2)  # [B, N, C]
         bp_loc, bn_loc, u_loc, _, _ = evidence_to_beta_opinion(pos_e_loc, neg_e_loc)
 
         # Level 1 Jøsang Averaging Fusion (correlated Global + Local from same image) -> View opinion
@@ -334,6 +338,7 @@ class HEMFBridge(nn.Module):
             u_pat,
             u_rgb,
             u_xray,
+            u_other,
             conflict,
             alpha_pat,
             beta_pat,
@@ -360,6 +365,7 @@ class HEMFBridge(nn.Module):
         Tensor,
         Tensor,
         Tensor,
+        Tensor,
         Optional[Tensor],
         Tensor,
         Tensor,
@@ -376,19 +382,18 @@ class HEMFBridge(nn.Module):
         )
         b_glob, u_glob, _ = evidence_to_dirichlet_opinion(e_glob)
 
-        # Branch 2: Local lesion patch opinion -> salience -> temperature-scaled local pooling
+        # Branch 2: Local lesion patch opinion -> Concept-Disentangled Evidential MIL Pooling
         e_loc_p = self._bounded_evidence(
             self.local_dir_head(spatial_tokens), max_val=self.max_evidence_dir
         )
-        _, u_p, _ = evidence_to_dirichlet_opinion(e_loc_p)  # [B, N, P, 1]
+        b_loc_p, u_p, _ = evidence_to_dirichlet_opinion(e_loc_p)  # [B, N, P, K], [B, N, P, 1]
 
         u_loc_p_scalar = u_p.squeeze(-1)  # [B, N, P]
         salience_maps = 1.0 - u_loc_p_scalar  # [B, N, P]
 
-        patch_weights = F.softmax(
-            salience_maps / max(self.local_pool_temp, 1e-4), dim=-1
-        ).unsqueeze(-1)  # [B, N, P, 1]
-        e_loc = (patch_weights * e_loc_p).sum(dim=2)  # [B, N, K]
+        temp = max(self.local_pool_temp, 1e-4)
+        concept_patch_weights = F.softmax(b_loc_p / temp, dim=2)  # [B, N, P, K]
+        e_loc = (concept_patch_weights * e_loc_p).sum(dim=2)  # [B, N, K]
         b_loc, u_loc, _ = evidence_to_dirichlet_opinion(e_loc)
 
         # Level 1 Jøsang Averaging Fusion (correlated Global + Local from same image) -> View opinion
@@ -437,6 +442,7 @@ class HEMFBridge(nn.Module):
             u_pat,
             u_rgb,
             u_xray,
+            u_other,
             conflict,
             alpha_pat,
             None,
@@ -448,6 +454,141 @@ class HEMFBridge(nn.Module):
             has_rgb,
             has_xray,
         )
+
+    @staticmethod
+    def _allocate_modality_quotas(
+        capacities: list[int],
+        u_scalars: list[float],
+        target_k: int,
+        min_info: float = 0.05,
+    ) -> list[int]:
+        """Water-filling token quota allocation proportional to modality informativeness (1 - u_m)."""
+        num_m = len(capacities)
+        quotas = [0] * num_m
+        total_cap = sum(capacities)
+        remaining = min(int(target_k), total_cap)
+        if remaining <= 0:
+            return quotas
+
+        active = [m for m in range(num_m) if capacities[m] > 0]
+        if len(active) == 1:
+            quotas[active[0]] = remaining
+            return quotas
+
+        weights = [
+            max(float(min_info), 1.0 - max(0.0, min(1.0, float(u_scalars[m]))))
+            if capacities[m] > 0
+            else 0.0
+            for m in range(num_m)
+        ]
+
+        while remaining > 0 and active:
+            w_sum = sum(weights[m] for m in active)
+            if w_sum <= 0.0:
+                w_sum = float(len(active))
+                raw = {m: remaining / w_sum for m in active}
+            else:
+                raw = {m: remaining * (weights[m] / w_sum) for m in active}
+
+            saturated = [m for m in active if int(math.floor(raw[m])) >= (capacities[m] - quotas[m])]
+            if saturated:
+                for m in saturated:
+                    add = capacities[m] - quotas[m]
+                    quotas[m] += add
+                    remaining -= add
+                    active.remove(m)
+                continue
+
+            for m in active:
+                add = int(math.floor(raw[m]))
+                quotas[m] += add
+                remaining -= add
+
+            if remaining > 0:
+                order = sorted(
+                    active,
+                    key=lambda m: (raw[m] - math.floor(raw[m]), weights[m]),
+                    reverse=True,
+                )
+                for m in order:
+                    if remaining <= 0:
+                        break
+                    if quotas[m] < capacities[m]:
+                        quotas[m] += 1
+                        remaining -= 1
+            break
+
+        return quotas
+
+    def _select_modality_proportional_indices(
+        self,
+        flat_scores: Tensor,
+        patch_valid_mask: Tensor,
+        flat_mod_ids: Tensor,
+        u_mod_scalars: Tensor,
+    ) -> Tensor:
+        """Select Top-B patch indices per sample using Level-2 modality informativeness (1 - u_m)."""
+        B_batch, total_spatial = flat_scores.shape
+        budget = self.token_budget
+        device = flat_scores.device
+        selected_rows: list[Tensor] = []
+
+        for b in range(B_batch):
+            row_valid = patch_valid_mask[b]
+            row_scores = flat_scores[b]
+            row_mods = flat_mod_ids[b]
+
+            mod_masks = [
+                row_valid & (row_mods == 0),
+                row_valid & (row_mods == 1),
+                row_valid & (row_mods >= 2),
+            ]
+            capacities = [int(m.sum().item()) for m in mod_masks]
+            active_count = sum(1 for c in capacities if c > 0)
+
+            # Fast path when <= 1 modality is present: identical to masked global top-k
+            if active_count <= 1:
+                masked = row_scores.masked_fill(~row_valid, -1e9)
+                _, idx = torch.topk(masked, k=budget, dim=0)
+                idx_sorted, _ = idx.sort(dim=0)
+                selected_rows.append(idx_sorted)
+                continue
+
+            u_vals = [float(u_mod_scalars[b, m].item()) for m in range(3)]
+            quotas = self._allocate_modality_quotas(capacities, u_vals, budget)
+
+            chosen_parts: list[Tensor] = []
+            for m, k_m in enumerate(quotas):
+                if k_m <= 0:
+                    continue
+                mod_indices = torch.nonzero(mod_masks[m], as_tuple=False).squeeze(-1)
+                if k_m >= mod_indices.numel():
+                    chosen_parts.append(mod_indices)
+                else:
+                    mod_scores = row_scores[mod_indices]
+                    _, rel_top = torch.topk(mod_scores, k=k_m, dim=0)
+                    chosen_parts.append(mod_indices[rel_top])
+
+            chosen = (
+                torch.cat(chosen_parts, dim=0)
+                if chosen_parts
+                else torch.empty((0,), dtype=torch.long, device=device)
+            )
+            if chosen.numel() < budget:
+                need = budget - chosen.numel()
+                avail_mask = torch.ones(total_spatial, dtype=torch.bool, device=device)
+                if chosen.numel() > 0:
+                    avail_mask[chosen] = False
+                filler_scores = row_scores.masked_fill(~row_valid, -1e9).masked_fill(
+                    ~avail_mask, -1e12
+                )
+                _, filler = torch.topk(filler_scores, k=need, dim=0)
+                chosen = torch.cat([chosen, filler], dim=0)
+
+            chosen_sorted, _ = chosen.sort(dim=0)
+            selected_rows.append(chosen_sorted)
+
+        return torch.stack(selected_rows, dim=0)
 
     def forward(
         self,
@@ -492,6 +633,7 @@ class HEMFBridge(nn.Module):
                 u_pat,
                 u_rgb,
                 u_xray,
+                u_other,
                 conflict,
                 alpha_pat,
                 beta_pat,
@@ -512,6 +654,7 @@ class HEMFBridge(nn.Module):
                 u_pat,
                 u_rgb,
                 u_xray,
+                u_other,
                 conflict,
                 alpha_pat,
                 beta_pat,
@@ -527,6 +670,21 @@ class HEMFBridge(nn.Module):
             )
         else:
             raise ValueError(f"Unsupported task: {task}. Expected 'multilabel' or 'dirichlet'.")
+
+        # Compute scalar modality & patient uncertainties early so Level-2 informs Token Budgeting
+        if u_pat.shape[-1] > 1 and beta_pat is not None:
+            prob_w = alpha_pat / (alpha_pat + beta_pat).clamp(min=1e-6)
+            prob_w = prob_w / prob_w.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+            u_pat_scalar = (prob_w * u_pat).sum(dim=-1, keepdim=True)
+            u_rgb_scalar = (prob_w * u_rgb).sum(dim=-1, keepdim=True)
+            u_xray_scalar = (prob_w * u_xray).sum(dim=-1, keepdim=True)
+            u_other_scalar = (prob_w * u_other).sum(dim=-1, keepdim=True)
+        else:
+            u_pat_scalar = u_pat.mean(dim=-1, keepdim=True) if u_pat.shape[-1] > 1 else u_pat
+            u_rgb_scalar = u_rgb.mean(dim=-1, keepdim=True) if u_rgb.shape[-1] > 1 else u_rgb
+            u_xray_scalar = u_xray.mean(dim=-1, keepdim=True) if u_xray.shape[-1] > 1 else u_xray
+            u_other_scalar = u_other.mean(dim=-1, keepdim=True) if u_other.shape[-1] > 1 else u_other
+        u_mod_scalars = torch.cat([u_rgb_scalar, u_xray_scalar, u_other_scalar], dim=-1)
 
         # Evidential Dynamic Token Budgeting (NO Q-Former!)
         # score[i, p] = (1 - u_view[i]) * salience[i, p]
@@ -551,13 +709,32 @@ class HEMFBridge(nn.Module):
         if P == self.num_patches:
             pos_emb = self.spatial_pos_embed
         else:
-            # Interpolate 2D pos embed if P differs from default grid_size^2
-            pos_emb = F.interpolate(
-                self.spatial_pos_embed.view(1, self.num_patches, D).transpose(1, 2),
-                size=P,
-                mode="linear",
-                align_corners=False,
-            ).transpose(1, 2).unsqueeze(1)
+            src_side = int(math.isqrt(self.num_patches))
+            dst_side = int(math.isqrt(P))
+            if src_side * src_side == self.num_patches and dst_side * dst_side == P:
+                grid_2d = (
+                    self.spatial_pos_embed.view(1, src_side, src_side, D)
+                    .permute(0, 3, 1, 2)
+                    .float()
+                )
+                interp_2d = F.interpolate(
+                    grid_2d,
+                    size=(dst_side, dst_side),
+                    mode="bicubic",
+                    align_corners=False,
+                )
+                pos_emb = (
+                    interp_2d.permute(0, 2, 3, 1)
+                    .reshape(1, 1, P, D)
+                    .to(dtype=self.spatial_pos_embed.dtype)
+                )
+            else:
+                pos_emb = F.interpolate(
+                    self.spatial_pos_embed.view(1, self.num_patches, D).transpose(1, 2),
+                    size=P,
+                    mode="linear",
+                    align_corners=False,
+                ).transpose(1, 2).unsqueeze(1)
         spatial_with_pos = (
             spatial_tokens + mod_emb.unsqueeze(2) + view_emb.unsqueeze(2) + pos_emb
         )
@@ -566,6 +743,7 @@ class HEMFBridge(nn.Module):
         flat_spatial = spatial_with_pos.reshape(B, total_spatial, D)
         flat_scores = token_scores.reshape(B, total_spatial)
         patch_valid_mask = valid_mask.unsqueeze(-1).expand(B, N, P).reshape(B, total_spatial)
+        flat_mod_ids = modality_ids.unsqueeze(-1).expand(B, N, P).reshape(B, total_spatial)
 
         if total_spatial <= self.token_budget:
             # Keep all spatial tokens with salience-gated residual
@@ -573,10 +751,13 @@ class HEMFBridge(nn.Module):
             selected_spatial = gate * flat_spatial
             selected_spatial_mask = patch_valid_mask
         else:
-            # Select Top-B spatial tokens with order-preserving anatomical sorting and salience-gated residual
-            masked_scores = flat_scores.masked_fill(~patch_valid_mask, -1e9)
-            top_scores, top_idx = torch.topk(masked_scores, k=self.token_budget, dim=1)
-            top_idx, _ = top_idx.sort(dim=1)
+            # Select Top-B spatial tokens via Informativeness-Proportional Budgeting (1 - u_m)
+            top_idx = self._select_modality_proportional_indices(
+                flat_scores=flat_scores,
+                patch_valid_mask=patch_valid_mask,
+                flat_mod_ids=flat_mod_ids,
+                u_mod_scalars=u_mod_scalars,
+            )
             idx_expand = top_idx.unsqueeze(-1).expand(-1, -1, D)
             gathered_spatial = torch.gather(flat_spatial, dim=1, index=idx_expand)
             selected_spatial_mask = torch.gather(patch_valid_mask, dim=1, index=top_idx)
@@ -585,26 +766,18 @@ class HEMFBridge(nn.Module):
             gate = (1.0 + torch.sigmoid(raw_top_scores)).to(dtype=gathered_spatial.dtype).unsqueeze(-1)
             selected_spatial = gate * gathered_spatial
 
-        # Fused Uncertainty + Semantic Belief token z_u (1 token per patient)
-        # For multi-label (C > 1), weight class uncertainties by predicted disease probability
-        # so 119 trivial negative classes do not dilute uncertainty of candidate diseases.
-        if u_pat.shape[-1] > 1 and beta_pat is not None:
-            prob_w = alpha_pat / (alpha_pat + beta_pat).clamp(min=1e-6)
-            prob_w = prob_w / prob_w.sum(dim=-1, keepdim=True).clamp(min=1e-6)
-            u_pat_scalar = (prob_w * u_pat).sum(dim=-1, keepdim=True)
-            u_rgb_scalar = (prob_w * u_rgb).sum(dim=-1, keepdim=True)
-            u_xray_scalar = (prob_w * u_xray).sum(dim=-1, keepdim=True)
-        else:
-            u_pat_scalar = u_pat.mean(dim=-1, keepdim=True) if u_pat.shape[-1] > 1 else u_pat
-            u_rgb_scalar = u_rgb.mean(dim=-1, keepdim=True) if u_rgb.shape[-1] > 1 else u_rgb
-            u_xray_scalar = u_xray.mean(dim=-1, keepdim=True) if u_xray.shape[-1] > 1 else u_xray
+        # Fused Uncertainty + Uncertainty-Gated Semantic Belief token z_u (1 token per patient):
+        # z_u = z_unc + (1 - u_pat_scalar) * z_belief
         u_summary = torch.cat([u_pat_scalar, u_rgb_scalar, u_xray_scalar, conflict], dim=-1)
         z_unc = self.uncertainty_token_mlp(u_summary.to(dtype=global_tokens.dtype)).unsqueeze(1)
         if task == "multilabel":
             z_belief = self.belief_token_mlp_beta(b_pat.to(dtype=global_tokens.dtype)).unsqueeze(1)
         else:
             z_belief = self.belief_token_mlp_dir(b_pat.to(dtype=global_tokens.dtype)).unsqueeze(1)
-        z_u = z_unc + z_belief
+        belief_gate = (
+            (1.0 - u_pat_scalar).clamp(min=0.0, max=1.0).to(dtype=z_belief.dtype).unsqueeze(1)
+        )
+        z_u = z_unc + belief_gate * z_belief
 
         # Assemble [z_u (1), global (N), selected_spatial (S)] -> project -> TargetMatchedRMSNorm
         assembled = torch.cat([z_u, global_with_mod, selected_spatial], dim=1)

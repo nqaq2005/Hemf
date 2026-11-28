@@ -6,7 +6,10 @@ compact L x L spatial token grid via spatially-localized sub-grid cross-attentio
 
 from __future__ import annotations
 
+import json
 import math
+import os
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import torch
@@ -130,7 +133,7 @@ class SpatialVisionAggregator(nn.Module):
     def __init__(
         self,
         dim: int,
-        grid_size: int = 6,
+        grid_size: int = 8,
         num_heads: int = 8,
         depth: int = 2,
     ) -> None:
@@ -251,7 +254,7 @@ class HeterogeneousVisionSVA(nn.Module):
         vit_name: str = "google/siglip2-so400m-patch14-384",
         cnn_name: str = "convnext_large_mlp.clip_laion2b_soup_ft_in12k_in1k_384",
         out_dim: int = 768,
-        grid_size: int = 6,
+        grid_size: int = 8,
         mode: str = "vit_cnn",
         use_stub: bool = False,
         num_heads: int = 8,
@@ -305,6 +308,68 @@ class HeterogeneousVisionSVA(nn.Module):
                     backbone.eval()
         return self
 
+    @staticmethod
+    def _is_offline_env() -> bool:
+        return any(
+            os.environ.get(k, "").strip().lower() in ("1", "true", "yes")
+            for k in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+        )
+
+    @staticmethod
+    def _load_timm_cnn(cnn_name: str) -> nn.Module:
+        """Load timm CNN feature extractor supporting offline local folders and checkpoints."""
+        import timm
+
+        if "::" in cnn_name:
+            arch, weight_path = cnn_name.split("::", 1)
+            return timm.create_model(
+                arch.strip(),
+                pretrained=True,
+                features_only=True,
+                pretrained_cfg_overlay={"file": weight_path.strip()},
+            )
+
+        local_dir: Optional[Path] = None
+        if cnn_name.startswith("local-dir:"):
+            local_dir = Path(cnn_name[len("local-dir:") :])
+        elif ":" not in cnn_name and Path(cnn_name).is_dir():
+            local_dir = Path(cnn_name)
+
+        if local_dir is not None:
+            try:
+                return timm.create_model(
+                    f"local-dir:{local_dir}",
+                    pretrained=True,
+                    features_only=True,
+                )
+            except (ValueError, RuntimeError):
+                cfg_file = local_dir / "config.json"
+                arch = local_dir.name
+                if cfg_file.is_file():
+                    with cfg_file.open("r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                    arch = str(meta.get("architecture") or arch)
+                weight_candidates = [
+                    local_dir / "model.safetensors",
+                    local_dir / "pytorch_model.bin",
+                    *sorted(local_dir.glob("*.safetensors")),
+                    *sorted(local_dir.glob("*.bin")),
+                    *sorted(local_dir.glob("*.pth")),
+                ]
+                weight_file = next((p for p in weight_candidates if p.is_file()), None)
+                if weight_file is None:
+                    raise FileNotFoundError(
+                        f"No model weight file (.safetensors/.bin/.pth) found in local CNN directory: {local_dir}"
+                    )
+                return timm.create_model(
+                    arch,
+                    pretrained=True,
+                    features_only=True,
+                    pretrained_cfg_overlay={"file": str(weight_file)},
+                )
+
+        return timm.create_model(cnn_name, pretrained=True, features_only=True)
+
     def _ensure_backbones_loaded(
         self,
         device: torch.device,
@@ -317,7 +382,12 @@ class HeterogeneousVisionSVA(nn.Module):
         if self.use_vit and self.vit_encoder is None:
             from transformers import AutoModel
 
-            model = AutoModel.from_pretrained(self.vit_name)
+            vit_kwargs = (
+                {"local_files_only": True}
+                if (self._is_offline_env() or Path(self.vit_name).exists())
+                else {}
+            )
+            model = AutoModel.from_pretrained(self.vit_name, **vit_kwargs)
             vision_model = getattr(model, "vision_model", model)
             if freeze_backbones:
                 for p in vision_model.parameters():
@@ -329,9 +399,7 @@ class HeterogeneousVisionSVA(nn.Module):
                 device=device, dtype=torch.float32
             )
         if self.use_cnn and self.cnn_encoder is None:
-            import timm
-
-            cnn = timm.create_model(self.cnn_name, pretrained=True, features_only=True)
+            cnn = self._load_timm_cnn(self.cnn_name)
             if freeze_backbones:
                 for p in cnn.parameters():
                     p.requires_grad = False

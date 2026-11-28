@@ -369,6 +369,55 @@ def test_build_optimizer_param_groups_decouples_weight_decay() -> None:
         assert id(param) not in no_decay_ids
 
 
+def test_build_optimizer_param_groups_differential_bridge_lr() -> None:
+    from torch.optim import AdamW
+
+    from med_vlm.training.trainer import _build_cosine_schedule_with_warmup, parse_args
+    from med_vlm.training.trainer_ddp import parse_args_ddp
+
+    class _Stage2MockModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.llm = nn.Linear(8, 4)
+            self.hemf_bridge = nn.Sequential(nn.Linear(8, 4), nn.LayerNorm(4))
+            self.vision_encoder = nn.Linear(8, 4)
+
+    mod = _Stage2MockModel()
+    groups = build_optimizer_param_groups(
+        mod,
+        weight_decay=0.01,
+        lr=1.5e-4,
+        bridge_lr=4e-5,
+    )
+    assert len(groups) == 4
+
+    by_key = {
+        (g["lr"], g["weight_decay"]): {id(p) for p in g["params"]}
+        for g in groups
+    }
+    assert id(mod.llm.weight) in by_key[(1.5e-4, 0.01)]
+    assert id(mod.llm.bias) in by_key[(1.5e-4, 0.0)]
+    assert id(mod.hemf_bridge[0].weight) in by_key[(4e-5, 0.01)]
+    assert id(mod.vision_encoder.weight) in by_key[(4e-5, 0.01)]
+    assert id(mod.hemf_bridge[0].bias) in by_key[(4e-5, 0.0)]
+    assert id(mod.hemf_bridge[1].weight) in by_key[(4e-5, 0.0)]
+    assert id(mod.vision_encoder.bias) in by_key[(4e-5, 0.0)]
+
+    # Verify cosine scheduler scales both base LRs proportionally
+    opt = AdamW(groups, lr=1.5e-4)
+    sched = _build_cosine_schedule_with_warmup(opt, num_warmup_steps=10, num_training_steps=100)
+    for _ in range(10):
+        opt.step()
+        sched.step()
+    lrs = [g["lr"] for g in opt.param_groups]
+    assert any(abs(x - 1.5e-4) < 1e-9 for x in lrs)
+    assert any(abs(x - 4e-5) < 1e-9 for x in lrs)
+
+    # Verify CLI parsing in both single-GPU and DDP trainers
+    assert parse_args(["--lr", "1.5e-4", "--bridge-lr", "4e-5"]).bridge_lr == 4e-5
+    assert parse_args_ddp(["--lr", "1.5e-4", "--bridge-lr", "4e-5"]).bridge_lr == 4e-5
+
+
 def test_run_training_validation_loop_logs_val_loss_and_saves_best_checkpoint(
     tmp_path: Path,
 ) -> None:
